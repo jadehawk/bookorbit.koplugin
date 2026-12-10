@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out distribution repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -37,7 +37,7 @@ jobs:
           echo "Using BookOrbit release ${tag}."
 
       - name: Check out BookOrbit release
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: bookorbit/bookorbit
           ref: ${{ steps.release.outputs.tag }}
@@ -50,13 +50,15 @@ jobs:
         run: |
           set -euo pipefail
           version=$(sed -n 's/^local PLUGIN_VERSION = "\([^"]*\)"/\1/p' upstream/koreader-plugin/bookorbit.koplugin/main.lua)
-          test -n "$version"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           sha=$(git -C upstream rev-parse HEAD)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Detect released plugin changes
         id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -68,12 +70,25 @@ jobs:
             changed=true
           fi
 
-          if ! git rev-parse "v${version}" >/dev/null 2>&1; then
+          release=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[]' |
+            jq -sc --arg tag "v${version}" 'map(select(.tag_name == $tag)) | if length > 1 then error("duplicate releases") else .[0] end')
+          release_exists=false
+          release_draft=false
+          archive_exists=false
+          if [[ "$release" != "null" ]]; then
+            release_exists=true
+            release_draft=$(jq -r '.draft' <<< "$release")
+            archive_exists=$(jq -r 'any(.assets[]; .name == "bookorbit.koplugin.zip" and .state == "uploaded" and .size > 0)' <<< "$release")
+          fi
+          if [[ "$release_exists" == "false" || "$release_draft" == "true" || "$archive_exists" == "false" ]]; then
             release_missing=true
           fi
 
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
           echo "release_missing=$release_missing" >> "$GITHUB_OUTPUT"
+          echo "release_exists=$release_exists" >> "$GITHUB_OUTPUT"
+          echo "release_draft=$release_draft" >> "$GITHUB_OUTPUT"
+          echo "archive_exists=$archive_exists" >> "$GITHUB_OUTPUT"
 
           if [[ "$changed" == "true" ]]; then
             echo "BookOrbit ${{ steps.release.outputs.tag }} contains plugin changes."
@@ -89,7 +104,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ steps.upstream.outputs.version }}"
-          if git rev-parse "v${version}" >/dev/null 2>&1; then
+          if [[ "${{ steps.changes.outputs.release_exists }}" == "true" ]] || git show-ref --verify --quiet "refs/tags/v${version}"; then
             echo "Released BookOrbit plugin changed, but plugin version v${version} already exists in this distribution repository. Bump PLUGIN_VERSION in bookorbit/bookorbit before the next BookOrbit release." >&2
             exit 1
           fi
@@ -100,7 +115,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y lua5.1
+          sudo apt-get install -y lua5.1 lua-bitop
           cd upstream
           find koreader-plugin/spec -maxdepth 1 -name '*_test.lua' -print0 | sort -z | xargs -0 -n1 /usr/bin/lua5.1
 
@@ -150,8 +165,26 @@ jobs:
           version="${{ steps.upstream.outputs.version }}"
           upstream_tag="${{ steps.release.outputs.tag }}"
           sha="${{ steps.upstream.outputs.sha }}"
-          git tag "v${version}"
-          git push origin "v${version}"
-          gh release create "v${version}" bookorbit.koplugin.zip \
-            --title "v${version}" \
-            --notes "Automated distribution of the BookOrbit KOReader plugin from BookOrbit release ${upstream_tag} (${sha})."
+          if git show-ref --verify --quiet "refs/tags/v${version}"; then
+            if ! git diff --quiet "refs/tags/v${version}" HEAD -- bookorbit.koplugin; then
+              echo "Existing tag v${version} does not match the plugin source; refusing to publish." >&2
+              exit 1
+            fi
+          else
+            git tag "v${version}"
+            git push origin "refs/tags/v${version}"
+          fi
+
+          if [[ "${{ steps.changes.outputs.release_exists }}" == "true" ]]; then
+            if [[ "${{ steps.changes.outputs.archive_exists }}" == "false" ]]; then
+              gh release upload "v${version}" bookorbit.koplugin.zip --clobber
+            fi
+            if [[ "${{ steps.changes.outputs.release_draft }}" == "true" ]]; then
+              gh release edit "v${version}" --draft=false
+            fi
+          else
+            gh release create "v${version}" bookorbit.koplugin.zip \
+              --verify-tag \
+              --title "v${version}" \
+              --notes "Automated distribution of the BookOrbit KOReader plugin from BookOrbit release ${upstream_tag} (${sha})."
+          fi
