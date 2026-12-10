@@ -183,9 +183,11 @@ BookOrbitApi.decodeResponse = decodeResponse
 -- Normalizes a user-entered server address to the API base, e.g.
 -- "https://books.example.com/" -> "https://books.example.com/api/v1".
 function BookOrbitApi.normalizeServerUrl(input)
-    if not input then return nil end
+    if type(input) ~= "string" then return nil end
     local url = util.trim(input)
-    if url == "" then return nil end
+    if url == "" or url:find("[%s%c%?#]") then return nil end
+    local parsed = parseHttpUrl(url)
+    if not parsed or parsed.port < 1 or parsed.port > 65535 then return nil end
     url = url:gsub("/+$", "")
     url = url:gsub("/api/v1/koreader$", "/api/v1")
     if not url:match("/api/v1$") then
@@ -381,21 +383,31 @@ function BookOrbitApi:request(method, path, body, extra_headers)
     return result.body, result.err, result.errbody
 end
 
-function BookOrbitApi:query(path, params)
-    if not params then return path end
+-- Params the catalog keeps for itself and never sends.
+local LOCAL_PARAMS = { on_device_filter = true, not_on_device_filter = true }
 
-    local keys = {}
-    for key, value in pairs(params) do
-        if value ~= nil and value ~= "" then
+-- The params a request carries, every value as the string a query string holds.
+local function wireParams(params)
+    local wire, keys = {}, {}
+    for key, value in pairs(params or {}) do
+        if not LOCAL_PARAMS[key] and value ~= nil and value ~= "" then
+            wire[key] = tostring(value)
             table.insert(keys, key)
         end
     end
     table.sort(keys)
+    return wire, keys
+end
+
+function BookOrbitApi:query(path, params)
+    if not params then return path end
+
+    local wire, keys = wireParams(params)
     if #keys == 0 then return path end
 
     local parts = {}
     for _, key in ipairs(keys) do
-        table.insert(parts, util.urlEncode(key) .. "=" .. util.urlEncode(tostring(params[key])))
+        table.insert(parts, util.urlEncode(key) .. "=" .. util.urlEncode(wire[key]))
     end
     return path .. "?" .. table.concat(parts, "&")
 end
@@ -640,6 +652,10 @@ function BookOrbitApi:exchangeAnnotations(books)
     return self:request("POST", "/koreader/plugin/annotations/exchange", self:withDevice({ books = books }))
 end
 
+function BookOrbitApi:annotationPendingBooks(hashes)
+    return self:request("POST", "/koreader/plugin/annotations/pending", self:withDevice({ hashes = hashes }))
+end
+
 function BookOrbitApi:exchangeAck(books)
     return self:request("POST", "/koreader/plugin/annotations/exchange-ack", self:withDevice({ books = books }))
 end
@@ -705,7 +721,13 @@ function BookOrbitApi:catalogSetRating(book_id, rating)
     return self:request("PUT", "/koreader/plugin/catalog/books/" .. tostring(book_id) .. "/rating", { rating = rating })
 end
 
+-- A list that leaves out books (excludeIds, every book on this device) goes as a
+-- body: the set can be far longer than a URL. Only servers advertising
+-- catalogBooksQuery have the route, and the catalog sets excludeIds only for them.
 function BookOrbitApi:catalogBooks(params)
+    if params and params.excludeIds ~= nil and params.excludeIds ~= "" then
+        return self:request("POST", "/koreader/plugin/catalog/books/query", (wireParams(params)))
+    end
     return self:request("GET", self:query("/koreader/plugin/catalog/books", params))
 end
 
@@ -742,6 +764,14 @@ function BookOrbitApi:downloadCatalogThumbnail(book_id, local_path, opts)
     opts.accept = "image/jpeg,image/*"
     opts.expect_content_type = "image/"
     return self:download("/koreader/plugin/catalog/books/" .. tostring(book_id) .. "/thumbnail", local_path, opts)
+end
+
+-- An author's portrait, from servers advertising catalogListsV2.
+function BookOrbitApi:downloadCatalogAuthorPhoto(author_id, local_path, opts)
+    opts = opts or {}
+    opts.accept = "image/jpeg,image/*"
+    opts.expect_content_type = "image/"
+    return self:download("/koreader/plugin/catalog/authors/" .. tostring(author_id) .. "/photo", local_path, opts)
 end
 
 -- Plugin self-update endpoints

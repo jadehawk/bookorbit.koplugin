@@ -24,7 +24,7 @@ local DocSettings = require("docsettings")
 local Event = require("ui/event")
 local UIManager = require("ui/uimanager")
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 local logger = require("logger")
 local md5 = require("ffi/sha2").md5
 
@@ -178,6 +178,14 @@ function BookOrbitBookmarks.applyLive(ui, to_apply)
     for _, entry in ipairs(to_apply.add or {}) do
         local existing_index, existing = findByPos(annotations, entry.pos)
         if existing_index then
+            local old_chapter, old_text, old_note, old_pageno = existing.chapter, existing.text, existing.note, existing.pageno
+            applyTitleFields(existing, entry.title, chapterForPos(ui, entry.pos))
+            if type(entry.pageno) == "number" then existing.pageno = entry.pageno end
+            if existing.chapter ~= old_chapter or existing.text ~= old_text
+                    or existing.note ~= old_note or existing.pageno ~= old_pageno then
+                touched = touched + 1
+                ui:handleEvent(Event:new("AnnotationsModified", { existing, index_modified = existing_index }))
+            end
             table.insert(applied, ackExisting(entry, existing))
         else
             local ok, resolves = pcall(document.isXPointerInDocument, document, entry.pos)
@@ -228,6 +236,13 @@ function BookOrbitBookmarks.applySidecar(file, to_apply)
     for _, entry in ipairs(to_apply.add or {}) do
         local existing_index, existing = findByPos(annotations, entry.pos)
         if existing_index then
+            local old_chapter, old_text, old_note, old_pageno = existing.chapter, existing.text, existing.note, existing.pageno
+            applyTitleFields(existing, entry.title, existing.chapter)
+            if type(entry.pageno) == "number" then existing.pageno = entry.pageno end
+            if existing.chapter ~= old_chapter or existing.text ~= old_text
+                    or existing.note ~= old_note or existing.pageno ~= old_pageno then
+                touched = touched + 1
+            end
             table.insert(applied, ackExisting(entry, existing))
         else
             -- No document is loaded, so the position cannot be verified and no
@@ -268,6 +283,12 @@ local function hasPending(to_apply)
     return to_apply and (#(to_apply.add or {}) > 0 or #(to_apply.delete or {}) > 0)
 end
 
+-- The server matches a copy whose bytes differ from the library file but cannot
+-- place its bookmarks, so nothing is exchanged and nothing failed.
+local function incompatibleResult()
+    return { uploaded = 0, applied = 0, deleted = 0, failed = 0, had_errors = false, incompatible = 1 }
+end
+
 --[[--
 Full bookmark exchange for one matched book. Blocking; callers run it from a
 step machine or a scheduled task.
@@ -288,10 +309,16 @@ nil, err for auth/network level failures.
 function BookOrbitBookmarks.exchangeBook(opts)
     local book = opts.state:getBook(opts.digest)
     if not book then return nil, "unmatched" end
+    if book.positionIncompatible then return incompatibleResult() end
 
     local bookmarks = opts.bookmarks or {}
-    local keys = BookOrbitBookmarks.collectKeys(bookmarks)
-    local keys_complete = #keys <= MAX_KEYS_PER_BOOK
+    local keys = BookOrbitBookmarks.collectKeys(opts.key_bookmarks or bookmarks)
+    local keys_complete = opts.keys_complete ~= false and #keys <= MAX_KEYS_PER_BOOK
+    if opts.file and opts.state.hasOtherCopy and opts.state:hasOtherCopy(opts.digest, opts.file) then
+        keys_complete = false
+    end
+    local sidecar_state
+    sidecar_state, keys_complete = BookOrbitSidecar.resolveExchangeState(opts.client, opts.sidecar_state, keys_complete)
     if not keys_complete then keys = {} end
 
     local result = { uploaded = 0, applied = 0, deleted = 0, failed = 0, had_errors = false }
@@ -311,6 +338,7 @@ function BookOrbitBookmarks.exchangeBook(opts)
                 hash = opts.digest,
                 keys = first_request and keys or {},
                 keysComplete = first_request and keys_complete or false,
+                sidecarState = first_request and sidecar_state or nil,
                 changes = chunk,
             },
         })
@@ -327,6 +355,12 @@ function BookOrbitBookmarks.exchangeBook(opts)
             if hash == opts.digest then
                 opts.state:setUnmatched(opts.digest)
                 return nil, "unmatched"
+            end
+        end
+        for _, hash in ipairs(body.positionIncompatible or {}) do
+            if hash == opts.digest then
+                opts.state:markPositionIncompatible(opts.digest)
+                return incompatibleResult()
             end
         end
         response = body.results and body.results[1] or nil
@@ -419,8 +453,10 @@ function BookOrbitBookmarks.exchangeOpenBook(opts)
         digest = opts.digest,
         bookmarks = bookmarks,
         bm_signature = signature,
+        sidecar_state = opts.sidecar_state,
         apply_mode = "live",
         ui = ui,
+        file = ui.document.file,
     })
 end
 

@@ -10,7 +10,7 @@ duplicating logic.
 local DocumentRegistry = require("document/documentregistry")
 local util = require("util")
 local T = require("ffi/util").template
-local _ = require("gettext")
+local _ = require("bookorbit_gettext")
 
 local CatalogUtil = {}
 
@@ -20,15 +20,9 @@ CatalogUtil.DEFAULT_GRID_ROWS = 3
 -- batch and the page rebuilds once when it lands.
 CatalogUtil.THUMBNAIL_BATCH_SIZE = 3
 CatalogUtil.MAX_RECENT_SEARCHES = 8
--- The server caps its ids filter at 200, so both device-derived lists are
--- bounded by it rather than by the size of the library.
+-- The server caps its ids filter at 200, so the On device list is bounded by it
+-- rather than by the size of the library.
 CatalogUtil.ON_DEVICE_MAX_IDS = 200
-CatalogUtil.NOT_ON_DEVICE_MAX_IDS = 200
--- Not-on-device has no server-side filter, so the list is assembled by walking
--- the newest books. Both bounds keep that walk to a fixed number of requests
--- however large the library is.
-CatalogUtil.NOT_ON_DEVICE_SCAN_PAGES = 5
-CatalogUtil.NOT_ON_DEVICE_SCAN_SIZE = 100
 
 CatalogUtil.SORTS = {
     { id = "title", text = _("Title") },
@@ -42,6 +36,7 @@ CatalogUtil.SORTS = {
 CatalogUtil.SORT_LABELS = {
     title = _("Title"),
     author = _("Author"),
+    published = _("Publication date"),
     recently_added = _("Recently added"),
     recently_updated = _("Recently updated"),
     recently_read = _("Recently read"),
@@ -51,6 +46,7 @@ CatalogUtil.SORT_LABELS = {
 CatalogUtil.NATURAL_ORDER = {
     title = "asc",
     author = "asc",
+    published = "asc",
     series = "asc",
     recently_added = "desc",
     recently_updated = "desc",
@@ -60,6 +56,7 @@ CatalogUtil.NATURAL_ORDER = {
 CatalogUtil.SORT_KIND = {
     title = "alpha",
     author = "alpha",
+    published = "time",
     series = "alpha",
     recently_added = "time",
     recently_updated = "time",
@@ -219,7 +216,7 @@ function CatalogUtil.formatRelativeTime(value, now)
     if days == 1 then
         return _("yesterday")
     end
-    return T(_("%1 days ago"), days)
+    return T(_.ngettext("1 day ago", "%1 days ago", days), days)
 end
 
 function CatalogUtil.readingStreakDays(dashboard, fallback)
@@ -245,27 +242,6 @@ function CatalogUtil.shortText(text, max_len)
     text = tostring(text or "")
     if #text <= max_len then return text end
     return util.fixUtf8(text:sub(1, max_len - 3), "?") .. "..."
-end
-
--- Walks the newest books through fetchPage(page) and keeps the ids isOnDevice
--- rejects. There is no server-side filter for this: which books are linked is
--- local KOReader state the server never sees, so the walk is bounded by both
--- the page count and the server's cap on the ids filter to stay predictable on
--- a large library. Returns nil plus the fetch error if a page fails.
-function CatalogUtil.scanNotOnDeviceIds(fetchPage, isOnDevice)
-    local ids = {}
-    for page = 1, CatalogUtil.NOT_ON_DEVICE_SCAN_PAGES do
-        local body, err = fetchPage(page)
-        if not body then return nil, err end
-        for _, book in ipairs(body.items or {}) do
-            if book.id ~= nil and not isOnDevice(book) then
-                table.insert(ids, book.id)
-                if #ids >= CatalogUtil.NOT_ON_DEVICE_MAX_IDS then return ids end
-            end
-        end
-        if body.hasNext ~= true then break end
-    end
-    return ids
 end
 
 -- Paths carry their meaning at the end, so an over-long one keeps its tail
@@ -352,6 +328,8 @@ function CatalogUtil.cleanDescriptionText(text)
     text = text:gsub("<%s*[Bb][Rr]%s*/?%s*>", "\n")
     text = text:gsub("<%s*/%s*[Pp]%s*>", "\n\n")
     text = text:gsub("<%s*[Pp][^>]*>", "")
+    text = text:gsub("<%s*/%s*[Hh][1-6]%s*>", "\n\n")
+    text = text:gsub("<%s*[Hh][1-6][^>]*>", "\n\n")
     text = text:gsub("<%s*/%s*[Dd][Ii][Vv]%s*>", "\n\n")
     text = text:gsub("<%s*[Dd][Ii][Vv][^>]*>", "")
     text = text:gsub("<%s*/%s*[Ll][Ii]%s*>", "\n")
@@ -388,9 +366,17 @@ end
 
 function CatalogUtil.transferErrorText(err)
     if err == "unsafe_destination" then
-        return _("The download destination is outside the selected folder.")
+        return _("The download destination is outside the selected folder or contains a symbolic link.")
     elseif err == "temp_dir_failed" then
         return _("Could not create a temporary download folder in the selected folder.")
+    elseif err == "hash_mismatch" then
+        return _("The downloaded file failed its integrity check. Retry the download. The previous file was kept.")
+    elseif err == "size_mismatch" then
+        return _("The download was incomplete. Retry the download. The previous file was kept.")
+    elseif err == "response_too_large" then
+        return _("The download exceeded its expected size. The previous file was kept.")
+    elseif err == "publish_failed" then
+        return _("Could not save the download. Check free space and folder permissions. The previous file was kept.")
     end
     return nil
 end
