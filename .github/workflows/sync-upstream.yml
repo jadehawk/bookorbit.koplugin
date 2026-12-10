@@ -22,6 +22,8 @@ jobs:
       - name: Check out distribution repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # A queued run must see source committed by the previous run.
+          ref: main
           fetch-depth: 0
 
       - name: Resolve latest published BookOrbit release
